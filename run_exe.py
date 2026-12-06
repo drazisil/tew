@@ -34,6 +34,7 @@ from tew.api.win32_handlers import (
     Win32Handlers,
 )
 from tew.automation import AutomationEventEmitter, EventLogger
+from tew.automation.game_setup import install_game_setup_signal
 from tew.automation.gui_events import install_gui_events, skip_noisy_classes
 from tew.hardware.cpu_zig import EBP, ESP, FatalHaltError
 from tew.hardware.cpu_zig import ZigCPU as CPU
@@ -723,6 +724,7 @@ automation = AutomationEventEmitter()
 # TEW_LOG_ALL_GUI=1 logs every GUI event, including the LOG_SKIP_CLASSES widgets.
 automation.subscribe(EventLogger(skip=None if os.environ.get("TEW_LOG_ALL_GUI") else skip_noisy_classes))
 install_gui_events(cpu, automation)
+install_game_setup_signal(mem, automation)    # `kill -USR1 <pid>` logs a game_setup event
 # Steps per batch (also the virtual-clock tick interval).
 # _TIMER_waitticks spins without Sleep/SleepEx so multimedia timers never fire
 # from the normal SleepEx path.  Advancing the clock here lets due callbacks fire.
