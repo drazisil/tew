@@ -196,14 +196,21 @@ def _d3dcolor_to_rgba(dif: int) -> tuple[float, float, float, float]:
     return r, g, b, a
 
 
+D3DPT_LINELIST     = 2 # Not yet supported; needs research
 D3DPT_TRIANGLELIST = 4
 D3DPT_TRIANGLEFAN = 6
 
 
-def _triangle_vertex_indices(prim_type: int, prim_count: int) -> list[int] | None:
+def _get_vertex_indices(prim_type: int, prim_count: int) -> list[int] | None:
     """Source-vertex index (relative to StartVertex) for each corner of the
     triangle list DrawPrimitive uploads, or None for a primitive type tew does
-    not draw. A fan of N triangles reads N+2 vertices and shares vertex 0."""
+    not draw. A list of n lines reads 2*n vertices, a list of n triangles 
+    reads 3*n vertices, and a fan of n triangles reads n+2 vertices. 
+    The returned list is the order the pipeline will read them in, 
+    so for a triangle fan it is [0, 1, 2, 0, 2, 3, 0, 3, 4] for prim_count=3.
+    """
+    if prim_type == D3DPT_LINELIST:
+        return list(range(prim_count * 2))
     if prim_type == D3DPT_TRIANGLELIST:
         return list(range(prim_count * 3))
     if prim_type == D3DPT_TRIANGLEFAN:
@@ -1022,7 +1029,7 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
             cpu.fatal_halt = True
             return
 
-        logger.info("d3d8", "Present: ENTER")
+        logger.debug("d3d8", "Present: ENTER")
         try:
             _finalize_frame_for_present(cpu, mem)
             submit_info = vk.VkSubmitInfo(
@@ -1064,7 +1071,7 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
             cpu.fatal_halt = True
             return
 
-        logger.info("d3d8",
+        logger.debug("d3d8",
             f"Present: OK image_idx={_state._vk_current_image_idx}")
         cpu.regs[EAX] = S_OK
 
@@ -1338,10 +1345,11 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
             cpu.fatal_halt = True
             return
 
-        vert_indices = _triangle_vertex_indices(prim_type, prim_count)
+        vert_indices = _get_vertex_indices(prim_type, prim_count)
         if vert_indices is None:
             logger.warn("d3d8",
-                f"DrawPrimitive: unsupported PrimType={prim_type}, skipping")
+                f"DrawPrimitive: unsupported PrimType={prim_type}, "
+                f"PrimCount={prim_count}, StartVertex={start_vert} -- skipping")
             cpu.regs[EAX] = S_OK
             return
 
@@ -1354,10 +1362,10 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
             cpu.regs[EAX] = S_OK
             return
 
+        import math
         import vulkan as vk
 
         stride  = _state._draw_stream_stride
-        n_verts = len(vert_indices)
         src_off = _state._draw_stream_ptr + start_vert * stride
         # Normalize against the game's own logical resolution, not the
         # (possibly WINDOW_SCALE-enlarged) physical swapchain -- the game
@@ -1369,14 +1377,11 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
         vp_h    = float(_state._vk_logical_height or 1)
 
         diffuse_off, uv_off = _fvf_layout(_state._draw_vertex_fvf)
-
-        out_verts = bytearray(n_verts * 40)
         flat = mem._buffer   # raw bytearray for fast access
-        for i in range(n_verts):
-            base = src_off + vert_indices[i] * stride
-            x,   = _struct.unpack_from('<f', flat, base)
-            y,   = _struct.unpack_from('<f', flat, base + 4)
-            z,   = _struct.unpack_from('<f', flat, base + 8)
+
+        def _read_vert(v_idx: int):
+            base = src_off + v_idx * stride
+            x, y, z = _struct.unpack_from('<fff', flat, base)
             if diffuse_off is not None:
                 dif, = _struct.unpack_from('<I', flat, base + diffuse_off)
             else:
@@ -1385,19 +1390,61 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
                 u, v = _struct.unpack_from('<ff', flat, base + uv_off)
             else:
                 u, v = 0.0, 0.0
-            xn = (x / vp_w) * 2.0 - 1.0
-            # Vulkan NDC's Y axis points DOWN by default (opposite of OpenGL),
-            # same direction as D3D8 screen-space Y -- no flip needed here,
-            # just rescale to [-1,1]. A GL-style "1 - y/h*2" flip (which
-            # tew used before) renders everything upside down: a quad meant
-            # for the top of the screen lands at the bottom instead.
-            # Confirmed live via direct GPU pixel + vertex-buffer readback --
-            # correct vertex data, correct color, correct UV, rendering at
-            # the wrong screen location entirely.
-            yn = (y / vp_h) * 2.0 - 1.0
             r, g, b, a = _d3dcolor_to_rgba(dif)
-            _struct.pack_into('<ffffffffff', out_verts, i * 40,
-                              xn, yn, z, 1.0, r, g, b, a, u, v)
+            return x, y, z, r, g, b, a, u, v
+
+        if prim_type == D3DPT_LINELIST:
+            # Expand each 2-vertex line segment into a 1px logical-space quad
+            # (2 triangles = 6 verts) so it renders through the existing
+            # TRIANGLE_LIST pipeline without topology switches.
+            n_verts = prim_count * 6
+            out_verts = bytearray(n_verts * 40)
+            out_cursor = 0
+
+            for p in range(prim_count):
+                x0, y0, z0, r0, g0, b0, a0, u0, v0 = _read_vert(vert_indices[p * 2])
+                x1, y1, z1, r1, g1, b1, a1, u1, v1 = _read_vert(vert_indices[p * 2 + 1])
+
+                dx = x1 - x0
+                dy = y1 - y0
+                length = math.hypot(dx, dy)
+                if length > 1e-6:
+                    nx = (-dy / length) * 0.5
+                    ny = ( dx / length) * 0.5
+                else:
+                    nx, ny = 0.5, 0.0
+
+                quad = (
+                    (x0 - nx, y0 - ny, z0, r0, g0, b0, a0, u0, v0),
+                    (x0 + nx, y0 + ny, z0, r0, g0, b0, a0, u0, v0),
+                    (x1 + nx, y1 + ny, z1, r1, g1, b1, a1, u1, v1),
+                    (x0 - nx, y0 - ny, z0, r0, g0, b0, a0, u0, v0),
+                    (x1 + nx, y1 + ny, z1, r1, g1, b1, a1, u1, v1),
+                    (x1 - nx, y1 - ny, z1, r1, g1, b1, a1, u1, v1),
+                )
+                for qx, qy, qz, qr, qg, qb, qa, qu, qv in quad:
+                    xn = (qx / vp_w) * 2.0 - 1.0
+                    yn = (qy / vp_h) * 2.0 - 1.0
+                    _struct.pack_into('<ffffffffff', out_verts, out_cursor,
+                                      xn, yn, qz, 1.0, qr, qg, qb, qa, qu, qv)
+                    out_cursor += 40
+        else:
+            n_verts = len(vert_indices)
+            out_verts = bytearray(n_verts * 40)
+            for i in range(n_verts):
+                x, y, z, r, g, b, a, u, v = _read_vert(vert_indices[i])
+                xn = (x / vp_w) * 2.0 - 1.0
+                # Vulkan NDC's Y axis points DOWN by default (opposite of OpenGL),
+                # same direction as D3D8 screen-space Y -- no flip needed here,
+                # just rescale to [-1,1]. A GL-style "1 - y/h*2" flip (which
+                # tew used before) renders everything upside down: a quad meant
+                # for the top of the screen lands at the bottom instead.
+                # Confirmed live via direct GPU pixel + vertex-buffer readback --
+                # correct vertex data, correct color, correct UV, rendering at
+                # the wrong screen location entirely.
+                yn = (y / vp_h) * 2.0 - 1.0
+                _struct.pack_into('<ffffffffff', out_verts, i * 40,
+                                  xn, yn, z, 1.0, r, g, b, a, u, v)
 
         size = len(out_verts)
 
@@ -1440,7 +1487,7 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
         # executes, well after this whole frame has finished recording).
         desc_set = _state._vk_descriptor_set  # default: opaque white
         tex = _state._bound_textures.get(0, 0)
-        if tex:
+        if tex and uv_off is not None:
             surf = _get_surface_ptr(tex, 0, mem)
             entry = _alloc_registry.get(surf) if surf else None
             if entry is not None and entry.get("vk_desc_set") is not None:
@@ -1450,7 +1497,8 @@ def make_vtable(stubs: Win32Handlers, memory: Memory, window_manager: WindowMana
                                    [desc_set], 0, None)
         vk.vkCmdDraw(cmd, n_verts, 1, 0, 0)
         logger.debug("d3d8",
-            f"DrawPrimitive: TRIANGLELIST prim_count={prim_count} image_idx={_state._vk_current_image_idx}")
+            f"DrawPrimitive: prim_type={prim_type} prim_count={prim_count} "
+            f"image_idx={_state._vk_current_image_idx}")
         cpu.regs[EAX] = S_OK
 
     dev[70] = _com_stub(stubs, "d3d8dev", "Dev::DrawPrimitive",
